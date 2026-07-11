@@ -923,14 +923,35 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
 
-        # ── Plot ──────────────────────────────────────────────────────────
+        # ── Plot + Scrollbar ──────────────────────────────────────────────
+        plot_container = QtWidgets.QVBoxLayout()
+        plot_container.setContentsMargins(0, 0, 0, 0)
+        plot_container.setSpacing(0)
+
         self.graphWidget = pg.PlotWidget(
             background='#0d1018',
             axisItems={'bottom': MsAxisItem(orientation='bottom')}
         )
         self.graphWidget.setMouseEnabled(x=False, y=False)
         self.graphWidget.showGrid(x=True, y=False, alpha=0.2)
-        body.addWidget(self.graphWidget, stretch=1)
+        plot_container.addWidget(self.graphWidget, stretch=1)
+
+        # Data scrollbar (hidden by default, shown when Freeze)
+        self._data_scrollbar = QtWidgets.QScrollBar(QtCore.Qt.Horizontal)
+        self._data_scrollbar.setStyleSheet("""
+            QScrollBar:horizontal {
+                background:#161926; height:16px; border:none; border-top:1px solid #2a3050;}
+            QScrollBar::handle:horizontal {
+                background:#3a6eff; min-width:40px; border-radius:3px; margin:2px;}
+            QScrollBar::handle:horizontal:hover {background:#5580ff;}
+            QScrollBar::add-line, QScrollBar::sub-line {width:0; height:0;}
+            QScrollBar::add-page, QScrollBar::sub-page {background:#1e2336;}
+        """)
+        self._data_scrollbar.setVisible(False)
+        self._data_scrollbar.valueChanged.connect(self._on_scroll_changed)
+        plot_container.addWidget(self._data_scrollbar)
+
+        body.addLayout(plot_container, stretch=1)
 
         # ── Right panel ───────────────────────────────────────────────────
         self._panel = SettingsPanel(self.n_channels, self.COLORS)
@@ -1032,12 +1053,16 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
         # ── Serial state ─────────────────────────────────────────────────────
         self._serial_mode = False
         self._serial_worker = None
+        self._capture_buf     = bytearray()            # Raw byte capture buffer
+        self._capture_max     = 5_000_000              # 5 million samples = 5s @ 1MHz
         self._serial_buf = [collections.deque(maxlen=self.n_samples * 10) for _ in range(self.n_channels)]
         for ch in range(self.n_channels):
             self._serial_buf[ch].extend(self.data[ch].tolist())
         self._serial_new_data = False
+        self._frozen          = False                   # Freeze/Pause state
+        self._scroll_pos      = 1.0                     # 0.0 = start, 1.0 = end (newest)
         self._serial_timer = QtCore.QTimer()
-        self._serial_timer.setInterval(33)  # 30 FPS instead of 60
+        self._serial_timer.setInterval(33)  # 30 FPS
         self._serial_timer.timeout.connect(self._serial_refresh)
 
         # ── Scan COM ports on startup ──────────────────────────────────
@@ -1150,16 +1175,31 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
 
     # ═══════════════════════════ TOOLBAR ══════════════════════════════════ #
     def _build_toolbar(self):
+        # Outer container
+        outer = QtWidgets.QWidget()
+        outer.setFixedHeight(56)
+        outer.setStyleSheet("background:#161926; border-bottom:1px solid #2a3050;")
+        outer_lay = QtWidgets.QHBoxLayout(outer)
+        outer_lay.setContentsMargins(0, 0, 0, 0)
+        outer_lay.setSpacing(0)
+
+        # ScrollArea to prevent button overlap when resizing
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea{background:transparent; border:none;}")
+        scroll.setFixedHeight(56)
+
         bar = QtWidgets.QWidget()
-        self._toolbar_widget = bar          # keep ref for theme switching
-        bar.setFixedHeight(56)
-        bar.setStyleSheet("background:#161926; border-bottom:1px solid #2a3050;")
+        self._toolbar_widget = bar
+        bar.setStyleSheet("background:#161926;")
         h = QtWidgets.QHBoxLayout(bar)
-        h.setContentsMargins(14, 4, 14, 4);  h.setSpacing(8)
+        h.setContentsMargins(14, 4, 14, 4);  h.setSpacing(6)
 
         logo = QtWidgets.QLabel("⚡ Logic Analyzer")
         logo.setStyleSheet("font-size:16px; font-weight:700; color:#3a6eff;")
-        h.addWidget(logo);  h.addSpacing(16)
+        h.addWidget(logo);  h.addSpacing(10)
 
         def vsep():
             s = QtWidgets.QFrame()
@@ -1167,54 +1207,61 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
             s.setStyleSheet("color:#2a3050;")
             return s
 
+        # Button styles WITHOUT min-width
         N = """QPushButton {
             background:#1e2336; color:#8899bb; border:1px solid #2a3050;
-            border-radius:6px; padding:5px 14px; font-size:13px; font-weight:600; min-width:120px;}
+            border-radius:6px; padding:5px 12px; font-size:12px; font-weight:600;}
             QPushButton:hover {background:#2a3050;color:#c8d8f0;border-color:#3a6eff;}"""
         A = """QPushButton {
             background:#1a3a8f; color:#fff; border:2px solid #3a6eff;
-            border-radius:6px; padding:5px 14px; font-size:13px; font-weight:700; min-width:120px;}"""
+            border-radius:6px; padding:5px 12px; font-size:12px; font-weight:700;}"""
         self._BTN_NORMAL = N;  self._BTN_ACTIVE = A
 
         # ── Mode badge (Live mode only) ─────────────────────────
         if self._mode == "live":
-            live_badge = QtWidgets.QLabel("🔴  LIVE")
+            live_badge = QtWidgets.QLabel("● LIVE")
             live_badge.setStyleSheet(
-                "color:#00ff88; font-size:14px; font-weight:700;"
+                "color:#00ff88; font-size:13px; font-weight:700;"
                 "background:rgba(0,200,100,0.12); border:1px solid #00c878;"
-                "border-radius:6px; padding:4px 12px; font-family:Segoe UI;")
+                "border-radius:6px; padding:3px 10px; font-family:Segoe UI;")
             h.addWidget(live_badge)
             h.addWidget(vsep())
 
-        self._btn_demo = QtWidgets.QPushButton("▶  Start Demo")
+        self._btn_demo = QtWidgets.QPushButton("▶ Demo")
         self._btn_demo.setStyleSheet(N)
         self._btn_demo.clicked.connect(self._toggle_demo)
-        # Live mode: ẩn nút Start Demo
         if self._mode == "live":
             self._btn_demo.hide()
 
-        self._btn_analyzer = QtWidgets.QPushButton("🔍  Auto-Detect & Decode")
+        # ── Freeze button ─────────────────────────────────────
+        self._btn_freeze = QtWidgets.QPushButton("⏸ Freeze")
+        self._btn_freeze.setStyleSheet(N)
+        self._btn_freeze.setToolTip("Freeze: dừng cập nhật để phân tích + cuộn lại xem")
+        self._btn_freeze.clicked.connect(self._toggle_freeze)
+
+        self._btn_analyzer = QtWidgets.QPushButton("🔍 Auto-Detect")
         self._btn_analyzer.setStyleSheet(N)
         self._btn_analyzer.clicked.connect(self._run_autodetect)
 
-        self._btn_manual = QtWidgets.QPushButton("⚙  Manual Decode")
+        self._btn_manual = QtWidgets.QPushButton("⚙ Manual")
         self._btn_manual.setStyleSheet(N)
         self._btn_manual.clicked.connect(self._run_manual_decode)
 
-        self._btn_range = QtWidgets.QPushButton("📐  Range Mgmt")
+        self._btn_range = QtWidgets.QPushButton("📐 Range")
         self._btn_range.setStyleSheet(N);  self._btn_range.setCheckable(True)
         self._btn_range.clicked.connect(self._toggle_range_mode)
 
-        self._btn_marker = QtWidgets.QPushButton("⏱  Timing Marker")
+        self._btn_marker = QtWidgets.QPushButton("⏱ Marker")
         self._btn_marker.setStyleSheet(N);  self._btn_marker.setCheckable(True)
         self._btn_marker.clicked.connect(self._toggle_marker_mode)
 
-        self._btn_export = QtWidgets.QPushButton("💾  Export")
+        self._btn_export = QtWidgets.QPushButton("💾 Export")
         self._btn_export.setStyleSheet(N)
         self._btn_export.clicked.connect(self._export_decoded_data)
 
-        for btn in (self._btn_demo, self._btn_analyzer, self._btn_manual,
-                    self._btn_range, self._btn_marker, self._btn_export):
+        for btn in (self._btn_demo, self._btn_freeze, self._btn_analyzer,
+                    self._btn_manual, self._btn_range, self._btn_marker,
+                    self._btn_export):
             h.addWidget(btn);  h.addWidget(vsep())
 
         # ── Serial Port (USB CDC) ───────────────────────────────────────
@@ -1231,7 +1278,7 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
                "border-color:#3a6eff;}")
 
         self._port_combo = QtWidgets.QComboBox()
-        self._port_combo.setFixedWidth(105)
+        self._port_combo.setFixedWidth(100)
         self._port_combo.setStyleSheet(SCS)
         self._port_combo.setToolTip("Chọn cổng COM (STM32 USB CDC)")
         if not _HAS_SERIAL:
@@ -1239,20 +1286,17 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
             self._port_combo.setEnabled(False)
 
         self._btn_scan = QtWidgets.QPushButton("↺")
-        self._btn_scan.setFixedWidth(30)
+        self._btn_scan.setFixedWidth(28)
         self._btn_scan.setStyleSheet(BSS)
         self._btn_scan.setToolTip("Quét / làm mới danh sách cổng COM")
         self._btn_scan.clicked.connect(self._scan_ports)
 
-        # Live mode: nút Connect nổi bật với màu xanh lá
         _LIVE_CONNECT_SS = (
             "QPushButton{background:#00c878;color:#000;border:none;"
-            "border-radius:6px;padding:5px 14px;font-size:13px;font-weight:700;"
-            "min-width:120px;}"
+            "border-radius:6px;padding:5px 12px;font-size:12px;font-weight:700;}"
             "QPushButton:hover{background:#00e890;}"
         )
         self._btn_connect = QtWidgets.QPushButton("🔌 Connect")
-        self._btn_connect.setFixedWidth(118)
         self._btn_connect.setStyleSheet(_LIVE_CONNECT_SS if self._mode == "live" else N)
         self._btn_connect.setToolTip("Kết nối / ngắt STM32 qua USB CDC")
         self._btn_connect.setEnabled(_HAS_SERIAL)
@@ -1262,27 +1306,15 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
         h.addWidget(self._btn_scan)
         h.addWidget(vsep())
         h.addWidget(self._btn_connect)
-        h.addWidget(vsep())
 
         h.addStretch()
 
-        # ranges list, clear markers, zoom buttons (compact, right-aligned)
+        # ── Zoom In / Zoom Out ──────────────────────────────────────────
         ZS = """QPushButton{
             background:#1e2336;color:#8899bb;border:1px solid #2a3050;
             border-radius:5px;padding:4px 10px;font-size:14px;font-weight:700;}
             QPushButton:hover{background:#2a3050;color:#c8d8f0;border-color:#3a6eff;}"""
 
-        for label, slot in [("📋 Ranges", self._open_range_manager),
-                             ("✕ Markers", self._clear_markers),
-                             ("🏷 Reset Labels", self._reset_channel_labels)]:
-            b = QtWidgets.QPushButton(label)
-            b.setStyleSheet(N)
-            b.clicked.connect(slot)
-            h.addWidget(b)
-
-        h.addSpacing(8)
-
-        # ── Zoom In / Zoom Out ──────────────────────────────────────────
         self._btn_zoom_in  = QtWidgets.QPushButton("🔍 +")
         self._btn_zoom_out = QtWidgets.QPushButton("🔍 −")
         for zb, tt, slot in [
@@ -1290,12 +1322,14 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
             (self._btn_zoom_out, "Zoom Out  (Ctrl +−)", self._zoom_out),
         ]:
             zb.setStyleSheet(ZS)
-            zb.setFixedWidth(62)
+            zb.setFixedWidth(55)
             zb.setToolTip(tt)
             zb.clicked.connect(slot)
             h.addWidget(zb)
 
-        return bar
+        scroll.setWidget(bar)
+        outer_lay.addWidget(scroll)
+        return outer
 
     # ═══════════════════════════ KEY EVENTS ══════════════════════════════ #
     def keyPressEvent(self, ev):
@@ -1562,7 +1596,81 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
             return None
         return int(hits[0] + (1 if "↑" in edge or "↓" in edge or "↕" in edge else 0))
     # ══════════════════════════ ANALYZER ══════════════════════════════════ #
+    def _find_best_signal_window(self, window_size=None):
+        """
+        Quét toàn bộ capture buffer, tìm vùng có nhiều tín hiệu nhất.
+        Trả về (start_index, activity_count) hoặc None nếu buffer rỗng.
+        """
+        total = len(self._capture_buf)
+        if total == 0:
+            return None
+        if window_size is None:
+            window_size = self.n_samples  # 2000
+        if total <= window_size:
+            return (0, 0)
+
+        best_start = 0
+        best_activity = 0
+        # Quét buffer với bước nhảy = 1/4 window để không bỏ sót
+        step = max(1, window_size // 4)
+        for start in range(0, total - window_size, step):
+            chunk = self._capture_buf[start:start + window_size]
+            # Đếm số lần tín hiệu thay đổi (transitions)
+            activity = sum(1 for i in range(1, len(chunk)) if chunk[i] != chunk[i-1])
+            if activity > best_activity:
+                best_activity = activity
+                best_start = start
+
+        return (best_start, best_activity)
+
+    def _scroll_to_position(self, start_index):
+        """
+        Di chuyển cửa sổ hiển thị đến vị trí start_index trong capture buffer.
+        Cập nhật self.data, scrollbar, và vẽ lại waveform.
+        """
+        total = len(self._capture_buf)
+        win = min(self.n_samples, total)
+        max_start = max(1, total - win)
+        start_index = max(0, min(start_index, max_start))
+        self._scroll_pos = start_index / max_start if max_start > 0 else 1.0
+        self._extract_view_window()
+        self._plot_waveform()
+        self.graphWidget.setXRange(0, win, padding=0)
+        yr = self.graphWidget.viewRange()[1]
+        self.graphWidget.setYRange(yr[0], yr[1], padding=0)
+
     def _run_autodetect(self):
+        # ── Bước 1: Nếu serial mode, tìm vùng có tín hiệu rồi nhảy đến đó ──
+        if self._serial_mode and self._capture_buf:
+            total = len(self._capture_buf)
+            self._status.showMessage(
+                f"Đang quét {total:,} mẫu trong buffer để tìm tín hiệu...")
+            QtWidgets.QApplication.processEvents()
+
+            result = self._find_best_signal_window()
+            if result is None or result[1] == 0:
+                self._status.showMessage(
+                    "⚠  Toàn bộ buffer đang trống — chưa có tín hiệu. "
+                    "Hãy Connect STM32 và đợi dữ liệu đổ về.")
+                return
+
+            best_start, best_activity = result
+            self._status.showMessage(
+                f"Tìm thấy vùng tín hiệu tại vị trí {best_start:,} "
+                f"({best_activity} transitions). Đang nhảy đến...")
+            QtWidgets.QApplication.processEvents()
+
+            # Tự động freeze nếu chưa freeze
+            if not self._frozen:
+                self._frozen = True
+                self._btn_freeze.setText("▶ Resume")
+                self._btn_freeze.setStyleSheet(self._BTN_ACTIVE)
+                self._data_scrollbar.setVisible(True)
+
+            # Nhảy đến vùng có tín hiệu
+            self._scroll_to_position(best_start)
+
+        # ── Bước 2: Phân tích dữ liệu đang hiển thị trên màn hình ──────────
         raw = self._decode_current_buffer_raw()
         n_samples = len(raw)
         non_zero = sum(1 for b in raw if b != 0)
@@ -1572,7 +1680,7 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
 
         if non_zero == 0:
             self._status.showMessage(
-                "⚠  Toàn bộ dữ liệu đang là 0 — chưa có tín hiệu thật. "
+                "⚠  Không có tín hiệu trong vùng hiển thị. "
                 "Hãy Connect STM32 và đảm bảo tín hiệu đang vào.")
             return
 
@@ -1590,7 +1698,10 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
             # Cập nhật nhãn kênh theo kết quả detect
             self._update_channel_labels_from_results(results)
 
-            self._status.showMessage(f"Auto-Detect & Decode hoàn tất: {', '.join([r.protocol for r in results])}")
+            self._redraw_overlays()
+            self._status.showMessage(
+                f"Auto-Detect & Decode hoàn tất: {', '.join([r.protocol for r in results])}  "
+                f"| {n_samples} mẫu, {non_zero} non-zero")
         else:
             self._status.showMessage(
                 f"Không tìm thấy giao thức — {n_samples} sample, {non_zero} non-zero. "
@@ -1615,26 +1726,28 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
             if protocol == "UART":
                 ch = config.get('channel', None)
                 if ch is not None:
-                    ch_role_map[ch] = "UART TX"
+                    # Kiểm tra xem đã có kênh nào được gán là UART TX chưa
+                    has_tx = any("UART TX" in name for name in new_names)
+                    ch_role_map[ch] = "UART RX" if has_tx else "UART TX"
             elif protocol == "I2C":
-                scl = config.get('scl_channel', None)
-                sda = config.get('sda_channel', None)
+                scl = config.get('scl_ch', None)
+                sda = config.get('sda_ch', None)
                 if scl is not None:
                     ch_role_map[scl] = "I2C SCL"
                 if sda is not None:
                     ch_role_map[sda] = "I2C SDA"
             elif protocol == "SPI":
-                for role, key in [("SPI CS",   'cs_channel'),
-                                   ("SPI CLK",  'sck_channel'),
-                                   ("SPI MOSI", 'mosi_channel'),
-                                   ("SPI MISO", 'miso_channel')]:
+                for role, key in [("SPI CS",   'cs_ch'),
+                                   ("SPI CLK",  'sck_ch'),
+                                   ("SPI MOSI", 'mosi_ch'),
+                                   ("SPI MISO", 'miso_ch')]:
                     ch = config.get(key, None)
                     if ch is not None:
                         ch_role_map[ch] = role
             elif protocol == "I2S":
-                for role, key in [("I2S SCK", 'sck_channel'),
-                                   ("I2S WS",  'ws_channel'),
-                                   ("I2S SD",  'sd_channel')]:
+                for role, key in [("I2S SCK", 'sck_ch'),
+                                   ("I2S WS",  'ws_ch'),
+                                   ("I2S SD",  'sd_ch')]:
                     ch = config.get(key, None)
                     if ch is not None:
                         ch_role_map[ch] = role
@@ -1669,27 +1782,13 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
 
     def _decode_current_buffer_raw(self):
         """
-        Pack dữ liệu 8 kênh thành raw bytes để decoder phân tích.
-        - Live mode: lấy từ _serial_buf (dữ liệu thật từ STM32)
-        - Demo mode: lấy từ self.data
+        Lấy raw bytes để decoder phân tích.
+        Chỉ trả về các bytes đúng với những gì đang hiển thị trên màn hình (self.data)
+        để annotation map chính xác 100% với X-axis của waveform.
         """
-        # Ở Live mode, lấy từ serial buffer thực
-        if self._serial_mode and any(len(buf) > 0 for buf in self._serial_buf):
-            n = max(len(buf) for buf in self._serial_buf)
-            n = min(n, 50_000)  # Giới hạn 50k sample để không freeze UI
-            byte_data = np.zeros(n, dtype=np.uint8)
-            for i in range(self.n_channels):
-                buf_list = list(self._serial_buf[i])
-                arr = np.array(buf_list[-n:], dtype=np.uint8)
-                if len(arr) < n:
-                    padded = np.zeros(n, dtype=np.uint8)
-                    padded[-len(arr):] = arr
-                    arr = padded
-                byte_data |= (arr.astype(np.uint8) << i)
-            return byte_data.tobytes()
-
-        # Demo mode hoặc chưa có serial data: lấy từ self.data
-        n = self.n_samples
+        if not self.data or len(self.data) == 0:
+            return b""
+        n = len(self.data[0])
         byte_data = np.zeros(n, dtype=np.uint8)
         for i in range(self.n_channels):
             channel_data = self.data[i][:n].astype(np.uint8)
@@ -2138,6 +2237,10 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
                                   **{'color': '#505878', 'font-size': '11pt'})
         self.graphWidget.setLabel('left', 'Channels',
                                   **{'color': '#505878', 'font-size': '11pt'})
+        
+        n_len = len(self.data[0]) if len(self.data) > 0 else self.n_samples
+        self.graphWidget.setLimits(xMin=0, xMax=n_len)
+        
         for i, signal in enumerate(self.data):
             if not self._ch_visible[i]:
                 continue
@@ -2185,6 +2288,12 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(
                 self, "Không có cổng", "Chọn cổng COM hợp lệ rồi thử lại.")
             return
+        # Clear old buffer on new connection
+        self._capture_buf.clear()
+        self._frozen = False
+        self._btn_freeze.setText("⏸ Freeze")
+        self._btn_freeze.setStyleSheet(self._BTN_NORMAL)
+        self._data_scrollbar.setVisible(False)
         self._serial_worker = SerialWorker(port)
         self._serial_worker.data_received.connect(self._on_serial_data)
         self._serial_worker.error_occurred.connect(self._on_serial_error)
@@ -2197,7 +2306,7 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
         self._btn_connect.setText("⏹ Disconnect")
         self._btn_connect.setStyleSheet(self._BTN_ACTIVE)
         self._status.showMessage(
-            f"Đã kết nối {port}  |  1 byte/sample · bit[0..7] = CH1..CH8")
+            f"Đã kết nối {port}  |  Capture buffer: tối đa {self._capture_max:,} mẫu (5s)")
 
     def _disconnect_serial(self):
         if self._serial_worker:
@@ -2205,12 +2314,25 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
             self._serial_worker = None
         self._serial_mode = False
         self._serial_timer.stop()
+        # Reset freeze
+        self._frozen = False
+        self._btn_freeze.setText("⏸ Freeze")
+        self._btn_freeze.setStyleSheet(self._BTN_NORMAL)
+        self._data_scrollbar.setVisible(False)
         self._btn_connect.setText("🔌 Connect")
         self._btn_connect.setStyleSheet(self._BTN_NORMAL)
-        self._status.showMessage("Đã ngắt kết nối serial")
+        cap_size = len(self._capture_buf)
+        self._status.showMessage(
+            f"Đã ngắt kết nối  |  Buffer giữ lại: {cap_size:,} mẫu")
 
     def _on_serial_data(self, chunk: bytes):
-        """Gọi từ SerialWorker thread – thêm bit vào circular buffer."""
+        """Gọi từ SerialWorker thread – đẩy raw bytes vào capture buffer."""
+        self._capture_buf.extend(chunk)
+        # Giới hạn capture buffer tối đa
+        if len(self._capture_buf) > self._capture_max:
+            excess = len(self._capture_buf) - self._capture_max
+            del self._capture_buf[:excess]
+        # Also feed into old serial_buf for backward compat
         arr = np.frombuffer(chunk, dtype=np.uint8)
         for ch in range(self.n_channels):
             self._serial_buf[ch].extend(((arr >> ch) & 1).tolist())
@@ -2220,26 +2342,55 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
         self._disconnect_serial()
         QtWidgets.QMessageBox.critical(self, "Lỗi Serial", msg)
 
+    def _extract_view_window(self):
+        """Trích xuất view window từ capture buffer dựa trên scroll position."""
+        total = len(self._capture_buf)
+        if total == 0:
+            return
+        win = min(self.n_samples, total)
+        if self._frozen:
+            max_start = max(0, total - win)
+            start = int(self._scroll_pos * max_start)
+        else:
+            start = total - win
+            self._scroll_pos = 1.0
+        end = start + win
+        chunk = self._capture_buf[start:end]
+        for i in range(self.n_channels):
+            self.data[i] = np.array([(b >> i) & 1 for b in chunk], dtype=np.uint8)
+        # Update scrollbar
+        if hasattr(self, '_data_scrollbar'):
+            self._data_scrollbar.blockSignals(True)
+            self._data_scrollbar.setMaximum(max(0, total - win))
+            self._data_scrollbar.setValue(start)
+            self._data_scrollbar.setPageStep(win)
+            self._data_scrollbar.blockSignals(False)
+        # Update status
+        cap_sec = total / 1_000_000
+        mode = "⏸ FROZEN" if self._frozen else "▶ LIVE"
+        self._status.showMessage(
+            f"{mode}  |  Buffer: {total:,} mẫu ({cap_sec:.2f}s)  |  "
+            f"Hiển thị: {win:,} mẫu  |  Vị trí: {start:,}–{end:,}")
+
     def _serial_refresh(self):
-        """Timer ~60fps: đẩy dữ liệu buffer vào plot."""
-        if not self._serial_new_data:
+        """Timer ~30fps: trích xuất view window và vẽ."""
+        if not self._serial_new_data and not self._frozen:
             return
         self._serial_new_data = False
-        for i in range(self.n_channels):
-            self.data[i] = np.array(self._serial_buf[i], dtype=np.uint8)
+        if self._frozen:
+            return  # Khi frozen, chỉ cập nhật khi user kéo scrollbar
+        self._extract_view_window()
 
         # Check trigger condition if set
         if self._trigger_info and self._serial_mode:
             ch, edge = self._trigger_info
             trigger_sample = self._find_trigger_sample(ch, edge)
             if trigger_sample is not None:
-                # Trigger hit - center view on trigger point
                 xr = self.graphWidget.viewRange()[0]
                 window_width = xr[1] - xr[0]
                 new_x0 = max(0, trigger_sample - window_width / 2)
                 new_x1 = min(self.n_samples, new_x0 + window_width)
                 self.graphWidget.setXRange(new_x0, new_x1, padding=0)
-                self._status.showMessage(f"Trigger @ sample {trigger_sample}")
 
         xr = self.graphWidget.viewRange()[0]
         yr = self.graphWidget.viewRange()[1]
@@ -2249,6 +2400,40 @@ class LogicAnalyzer(QtWidgets.QMainWindow):
             if now_ms - self._last_decode_time >= self._decode_interval_ms:
                 self._last_decode_time = now_ms
                 self._run_autodetect_realtime()
+        self.graphWidget.setXRange(xr[0], xr[1], padding=0)
+        self.graphWidget.setYRange(yr[0], yr[1], padding=0)
+        self._redraw_overlays()
+
+    def _toggle_freeze(self):
+        """Bật/tắt chế độ Freeze (đóng băng dữ liệu)."""
+        self._frozen = not self._frozen
+        if self._frozen:
+            self._btn_freeze.setText("▶ Resume")
+            self._btn_freeze.setStyleSheet(self._BTN_ACTIVE)
+            self._data_scrollbar.setVisible(True)
+            # Vẽ lại lần cuối
+            self._extract_view_window()
+            xr = self.graphWidget.viewRange()[0]
+            yr = self.graphWidget.viewRange()[1]
+            self._plot_waveform()
+            self.graphWidget.setXRange(xr[0], xr[1], padding=0)
+            self.graphWidget.setYRange(yr[0], yr[1], padding=0)
+            self._redraw_overlays()
+        else:
+            self._btn_freeze.setText("⏸ Freeze")
+            self._btn_freeze.setStyleSheet(self._BTN_NORMAL)
+            self._data_scrollbar.setVisible(False)
+
+    def _on_scroll_changed(self, value):
+        """User kéo scrollbar: cập nhật view window."""
+        total = len(self._capture_buf)
+        win = min(self.n_samples, total)
+        max_start = max(1, total - win)
+        self._scroll_pos = value / max_start if max_start > 0 else 1.0
+        self._extract_view_window()
+        xr = self.graphWidget.viewRange()[0]
+        yr = self.graphWidget.viewRange()[1]
+        self._plot_waveform()
         self.graphWidget.setXRange(xr[0], xr[1], padding=0)
         self.graphWidget.setYRange(yr[0], yr[1], padding=0)
         self._redraw_overlays()

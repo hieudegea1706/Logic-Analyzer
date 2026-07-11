@@ -176,7 +176,7 @@ class UARTDecoder(ProtocolDecoder):
             # Stop bit(s)
             stop_bit_idx = parity_bit_idx
             stop_ok = True
-            for stop_bit in range(self.stop_bits):
+            for stop_bit in range(int(self.stop_bits)):
                 stop_sample = sample_at_bit_center(
                     raw_bytes, start_idx, stop_bit_idx,
                     self.ticks_per_bit, self.channel

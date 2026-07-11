@@ -100,7 +100,7 @@ def detect_uart(profiles, sample_rate=1_000_000):
                         break
     if candidates:
         candidates.sort(key=lambda x: x['confidence'], reverse=True)
-        return candidates[0]
+        return candidates
     return None
 
 

@@ -44,22 +44,25 @@ class ProtocolDetector:
         profiles = profile_channels(raw_bytes, self.num_channels)
 
         # 1. UART
-        uart_cfg = detect_uart(profiles, self.sample_rate)
-        if uart_cfg:
-            candidates.append(DetectionCandidate(
-                protocol="UART",
-                confidence=uart_cfg.get('confidence', 0.8),
-                channels={'TX': uart_cfg['channel']},
-                params={'baud_rate': uart_cfg['baud_rate']},
-                evidence={'profile': profiles.get(uart_cfg['channel'])}
-            ))
+        uart_cfgs = detect_uart(profiles, self.sample_rate)
+        if uart_cfgs:
+            if isinstance(uart_cfgs, dict):
+                uart_cfgs = [uart_cfgs]
+            for uart_cfg in uart_cfgs:
+                candidates.append(DetectionCandidate(
+                    protocol="UART",
+                    confidence=uart_cfg.get('confidence', 0.8),
+                    channels={'TX': uart_cfg['channel']},
+                    params={'baud_rate': uart_cfg['baud_rate']},
+                    evidence={'profile': profiles.get(uart_cfg['channel'])}
+                ))
 
         # 2. I2C
         i2c_cfg = detect_i2c(profiles, raw_bytes)
         if i2c_cfg:
             candidates.append(DetectionCandidate(
                 protocol="I2C",
-                confidence=0.9,
+                confidence=0.75,
                 channels={'SCL': i2c_cfg['scl_ch'], 'SDA': i2c_cfg['sda_ch']},
                 params={},
                 evidence={
@@ -101,7 +104,19 @@ class ProtocolDetector:
 
         # Sort by confidence
         candidates.sort(key=lambda c: c.confidence, reverse=True)
-        return candidates
+
+        # Lọc bỏ các candidate trùng chân (ưu tiên confidence cao hơn)
+        used_channels = set()
+        filtered_candidates = []
+        for cand in candidates:
+            # Lấy tất cả các chân được sử dụng bởi candidate này
+            cand_ch_set = {ch for ch in cand.channels.values() if ch is not None}
+            # Nếu không có chân nào bị trùng với các giao thức đã chọn trước đó (độ tin cậy cao hơn)
+            if not cand_ch_set.intersection(used_channels):
+                filtered_candidates.append(cand)
+                used_channels.update(cand_ch_set)
+
+        return filtered_candidates
 
     def detect_uart(self, raw_bytes: bytes) -> Optional[DetectionCandidate]:
         """Phát hiện UART cụ thể."""
@@ -109,6 +124,8 @@ class ProtocolDetector:
         profiles = profile_channels(raw_bytes, self.num_channels)
         cfg = detect_uart(profiles, self.sample_rate)
         if cfg:
+            if isinstance(cfg, list):
+                cfg = cfg[0]
             return DetectionCandidate(
                 protocol="UART",
                 confidence=cfg.get('confidence', 0.8),
