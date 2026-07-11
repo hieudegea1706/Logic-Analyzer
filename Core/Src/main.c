@@ -43,11 +43,14 @@
 /* Private variables ---------------------------------------------------------*/
 I2C_HandleTypeDef hi2c1;
 
+SPI_HandleTypeDef hspi1;
+
 UART_HandleTypeDef huart1;
 
 osThreadId defaultTaskHandle;
 osThreadId UartTaskHandle;
 osThreadId I2cTaskHandle;
+osThreadId SpiTaskHandle;
 /* USER CODE BEGIN PV */
 
 /* USER CODE END PV */
@@ -57,9 +60,11 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_USART1_UART_Init(void);
+static void MX_SPI1_Init(void);
 void StartDefaultTask(void const * argument);
 void StartTask02(void const * argument);
 void StartTask03(void const * argument);
+void StartTask04(void const * argument);
 
 /* USER CODE BEGIN PFP */
 
@@ -101,6 +106,7 @@ int main(void)
   MX_GPIO_Init();
   MX_I2C1_Init();
   MX_USART1_UART_Init();
+  MX_SPI1_Init();
   /* USER CODE BEGIN 2 */
 
   /* USER CODE END 2 */
@@ -127,12 +133,16 @@ int main(void)
   defaultTaskHandle = osThreadCreate(osThread(defaultTask), NULL);
 
   /* definition and creation of UartTask */
-  osThreadDef(UartTask, StartTask02, osPriorityNormal, 0, 256);
+  osThreadDef(UartTask, StartTask02, osPriorityBelowNormal, 0, 256);
   UartTaskHandle = osThreadCreate(osThread(UartTask), NULL);
 
   /* definition and creation of I2cTask */
-  osThreadDef(I2cTask, StartTask03, osPriorityNormal, 0, 192);
+  osThreadDef(I2cTask, StartTask03, osPriorityBelowNormal, 0, 192);
   I2cTaskHandle = osThreadCreate(osThread(I2cTask), NULL);
+
+  /* definition and creation of SpiTask */
+  osThreadDef(SpiTask, StartTask04, osPriorityBelowNormal, 0, 192);
+  SpiTaskHandle = osThreadCreate(osThread(SpiTask), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
@@ -228,6 +238,44 @@ static void MX_I2C1_Init(void)
 }
 
 /**
+  * @brief SPI1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_SPI1_Init(void)
+{
+
+  /* USER CODE BEGIN SPI1_Init 0 */
+
+  /* USER CODE END SPI1_Init 0 */
+
+  /* USER CODE BEGIN SPI1_Init 1 */
+
+  /* USER CODE END SPI1_Init 1 */
+  /* SPI1 parameter configuration*/
+  hspi1.Instance = SPI1;
+  hspi1.Init.Mode = SPI_MODE_MASTER;
+  hspi1.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi1.Init.DataSize = SPI_DATASIZE_8BIT;
+  hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
+  hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
+  hspi1.Init.NSS = SPI_NSS_SOFT;
+  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_64;
+  hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
+  hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
+  hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+  hspi1.Init.CRCPolynomial = 10;
+  if (HAL_SPI_Init(&hspi1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN SPI1_Init 2 */
+
+  /* USER CODE END SPI1_Init 2 */
+
+}
+
+/**
   * @brief USART1 Initialization Function
   * @param None
   * @retval None
@@ -267,6 +315,7 @@ static void MX_USART1_UART_Init(void)
   */
 static void MX_GPIO_Init(void)
 {
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
   /* USER CODE BEGIN MX_GPIO_Init_1 */
 
   /* USER CODE END MX_GPIO_Init_1 */
@@ -275,6 +324,16 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOD_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(SPI1_CS_GPIO_Port, SPI1_CS_Pin, GPIO_PIN_SET);
+
+  /*Configure GPIO pin : SPI1_CS_Pin */
+  GPIO_InitStruct.Pin = SPI1_CS_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(SPI1_CS_GPIO_Port, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -314,15 +373,19 @@ void StartTask02(void const * argument)
 {
   /* USER CODE BEGIN StartTask02 */
    // Khai báo mảng chứa nội dung muốn phát
-  char mock_uart_msg[] = "Hello Logic Analyzer! Test UART 115200\r\n";
+	char tx_msg[] = "HELLO_SLAVE\r\n";
+	uint8_t rx_buf[32];
   /* Infinite loop */
-  for(;;)
-  {
-	  // Bắn dữ liệu ra chân TX (PA9)
-	  HAL_UART_Transmit(&huart1, (uint8_t*)mock_uart_msg, strlen(mock_uart_msg), 100);
+    for(;;)
+    {
+	  // Master gửi lệnh tới Slave
+	  HAL_UART_Transmit(&huart1, (uint8_t*)tx_msg, strlen(tx_msg), 100);
 
-      // Nghỉ 20 mili-giây nhường CPU cho luồng khác
-      osDelay(20);
+	  // Chờ Slave phản hồi (timeout 50ms)
+	  memset(rx_buf, 0, sizeof(rx_buf));
+	  HAL_UART_Receive(&huart1, rx_buf, 10, 50);
+
+      osDelay(100);  // Gửi mỗi 100ms
   }
   /* USER CODE END StartTask02 */
 }
@@ -337,18 +400,50 @@ void StartTask02(void const * argument)
 void StartTask03(void const * argument)
 {
   /* USER CODE BEGIN StartTask03 */
-	// Tạo 4 byte dữ liệu Hexa giả lập cảm biến
-	uint8_t mock_i2c_data[4] = {0xDE, 0xAD, 0xBE, 0xEF};
+	uint8_t tx_data[4] = {0x01, 0x02, 0x03, 0x04};  // Lệnh gửi tới Slave
+	uint8_t rx_data[4] = {0};                         // Buffer nhận phản hồi
   /* Infinite loop */
   for(;;)
   {
-	  // Phát I2C ra chân PB6, PB7 với địa chỉ ảo là 0x40
-	      HAL_I2C_Master_Transmit(&hi2c1, (0x40 << 1), mock_i2c_data, 4, 100);
+	  // Master gửi 4 byte dữ liệu tới Slave (địa chỉ 0x40)
+	  HAL_I2C_Master_Transmit(&hi2c1, (0x40 << 1), tx_data, 4, 100);
+	  osDelay(5);
 
-	      // Nghỉ 13 mili-giây (Thời gian lẻ để tạo ra sự đan xen ngẫu nhiên với UART)
-	      osDelay(13);
+      // Master yêu cầu Slave gửi lại 4 byte
+      HAL_I2C_Master_Receive(&hi2c1, (0x40 << 1), rx_data, 4, 100);
+
+	  osDelay(150);  // Chu kỳ 150ms
   }
   /* USER CODE END StartTask03 */
+}
+
+/* USER CODE BEGIN Header_StartTask04 */
+/**
+* @brief Function implementing the SpiTask thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartTask04 */
+void StartTask04(void const * argument)
+{
+  /* USER CODE BEGIN StartTask04 */
+	uint8_t tx_spi[4] = {0xAA, 0xBB, 0xCC, 0xDD};
+	uint8_t rx_spi[4] = {0};
+  /* Infinite loop */
+  for(;;)
+  {
+	  // Kéo CS xuống LOW → bắt đầu giao tiếp
+	  HAL_GPIO_WritePin(SPI1_CS_GPIO_Port, SPI1_CS_Pin, GPIO_PIN_RESET);
+
+	  // Gửi 4 byte và đồng thời nhận 4 byte từ Slave
+	  HAL_SPI_TransmitReceive(&hspi1, tx_spi, rx_spi, 4, 100);
+
+	  // Kéo CS lên HIGH → kết thúc giao tiếp
+	  HAL_GPIO_WritePin(SPI1_CS_GPIO_Port, SPI1_CS_Pin, GPIO_PIN_SET);
+
+	  osDelay(200);  // Chu kỳ 200ms
+  }
+  /* USER CODE END StartTask04 */
 }
 
 /**
